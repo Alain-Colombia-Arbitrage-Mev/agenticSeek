@@ -4,6 +4,7 @@ import socket
 import subprocess
 import time
 from urllib.parse import urlparse
+import threading
 
 import httpx
 import requests
@@ -14,6 +15,20 @@ from openai import OpenAI
 from sources.logger import Logger
 from sources.utility import pretty_print, animate_thinking
 
+
+# Global client cache for connection reuse
+_client_cache = {}
+_client_lock = threading.Lock()
+
+
+def get_cached_client(client_type: str, key: str, factory_fn):
+    """Get or create a cached client instance."""
+    cache_key = f"{client_type}:{key}"
+    with _client_lock:
+        if cache_key not in _client_cache:
+            _client_cache[cache_key] = factory_fn()
+        return _client_cache[cache_key]
+
 class Provider:
     def __init__(self, provider_name, model, server_address="127.0.0.1:5000", is_local=False):
         self.provider_name = provider_name.lower()
@@ -21,30 +36,33 @@ class Provider:
         self.is_local = is_local
         self.server_ip = server_address
         self.server_address = server_address
+
+        # Optimized: Primary providers (OpenRouter recommended)
         self.available_providers = {
-            "ollama": self.ollama_fn,
+            "openrouter": self.openrouter_fn,  # Primary - recommended
+            "ollama": self.ollama_fn,          # Local fallback
+            "openai": self.openai_fn,          # Alternative cloud
             "server": self.server_fn,
-            "openai": self.openai_fn,
             "lm-studio": self.lm_studio_fn,
             "huggingface": self.huggingface_fn,
             "google": self.google_fn,
             "deepseek": self.deepseek_fn,
             "together": self.together_fn,
             "dsk_deepseek": self.dsk_deepseek,
-            "openrouter": self.openrouter_fn,
             "test": self.test_fn
         }
         self.logger = Logger("provider.log")
         self.api_key = None
         self.internal_url, self.in_docker = self.get_internal_url()
-        self.unsafe_providers = ["openai", "deepseek", "dsk_deepseek", "together", "google", "openrouter"]
+        self.cloud_providers = ["openai", "deepseek", "dsk_deepseek", "together", "google", "openrouter"]
+
         if self.provider_name not in self.available_providers:
             raise ValueError(f"Unknown provider: {provider_name}")
-        if self.provider_name in self.unsafe_providers and self.is_local == False:
-            pretty_print("Warning: you are using an API provider. You data will be sent to the cloud.", color="warning")
+
+        # Initialize API key for cloud providers
+        if self.provider_name in self.cloud_providers and not self.is_local:
             self.api_key = self.get_api_key(self.provider_name)
-        elif self.provider_name != "ollama":
-            pretty_print(f"Provider: {provider_name} initialized at {self.server_ip}", color="success")
+            pretty_print(f"Provider: {provider_name} ({model}) inicializado", color="success")
 
     def get_model_name(self) -> str:
         return self.model
@@ -158,10 +176,17 @@ class Provider:
     def ollama_fn(self, history, verbose=False):
         """
         Use local or remote Ollama server to generate text.
+        Uses cached client for connection reuse.
         """
         thought = ""
         host = f"{self.internal_url}:11434" if self.is_local else f"http://{self.server_address}"
-        client = OllamaClient(host=host)
+
+        # Use cached client for better performance
+        client = get_cached_client(
+            "ollama",
+            host,
+            lambda: OllamaClient(host=host)
+        )
 
         try:
             stream = client.chat(
@@ -392,25 +417,47 @@ class Provider:
     def openrouter_fn(self, history, verbose=False):
         """
         Use OpenRouter API to generate text.
+        Uses cached client for connection reuse with retry logic for rate limits.
         """
-        client = OpenAI(api_key=self.api_key, base_url="https://openrouter.ai/api/v1")
         if self.is_local:
-            # This case should ideally not be reached if unsafe_providers is set correctly
-            # and is_local is False in config for openrouter
             raise Exception("OpenRouter is not available for local use. Change config.ini")
-        try:
-            response = client.chat.completions.create(
-                model=self.model,
-                messages=history,
-            )
-            if response is None:
-                raise Exception("OpenRouter response is empty.")
-            thought = response.choices[0].message.content
-            if verbose:
-                print(thought)
-            return thought
-        except Exception as e:
-            raise Exception(f"OpenRouter API error: {str(e)}") from e
+
+        # Use cached client for better performance
+        client = get_cached_client(
+            "openrouter",
+            self.api_key[:8],  # Use partial key as cache key
+            lambda: OpenAI(api_key=self.api_key, base_url="https://openrouter.ai/api/v1")
+        )
+
+        max_retries = 3
+        base_delay = 2  # seconds
+
+        for attempt in range(max_retries):
+            try:
+                response = client.chat.completions.create(
+                    model=self.model,
+                    messages=history,
+                )
+                if response is None:
+                    raise Exception("OpenRouter response is empty.")
+                thought = response.choices[0].message.content
+                if verbose:
+                    print(thought)
+                return thought
+            except Exception as e:
+                error_str = str(e).lower()
+                # Handle rate limit (429) errors with exponential backoff
+                if "429" in str(e) or "rate" in error_str or "too many" in error_str:
+                    if attempt < max_retries - 1:
+                        delay = base_delay * (2 ** attempt)  # Exponential backoff
+                        pretty_print(f"Rate limit alcanzado. Reintentando en {delay}s... (intento {attempt + 1}/{max_retries})", color="warning")
+                        time.sleep(delay)
+                        continue
+                    else:
+                        raise Exception("OpenRouter: Límite de tasa excedido. Intenta de nuevo en unos minutos.") from e
+                raise Exception(f"OpenRouter API error: {str(e)}") from e
+
+        raise Exception("OpenRouter: Máximo de reintentos alcanzado.")
 
     def dsk_deepseek(self, history, verbose=False):
         """

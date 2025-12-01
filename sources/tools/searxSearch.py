@@ -1,16 +1,26 @@
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 import os
+import hashlib
+import sys
 
 if __name__ == "__main__": # if running as a script for individual testing
     sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from sources.tools.tools import Tools
+from sources.cache import SearchResultCache
 
 class searxSearch(Tools):
+    # Class-level session for connection pooling
+    _session = None
+    _cache = None
+
     def __init__(self, base_url: str = None):
         """
         A tool for searching a SearxNG instance and extracting URLs and titles.
+        Uses connection pooling and caching for performance.
         """
         super().__init__()
         self.tag = "web_search"
@@ -23,6 +33,38 @@ class searxSearch(Tools):
         ]
         if not self.base_url:
             raise ValueError("SearxNG base URL must be provided either as an argument or via the SEARXNG_BASE_URL environment variable.")
+
+        # Initialize session with connection pooling (class-level singleton)
+        if searxSearch._session is None:
+            searxSearch._session = self._create_session()
+
+        # Initialize cache
+        if searxSearch._cache is None:
+            searxSearch._cache = SearchResultCache()
+
+    def _create_session(self) -> requests.Session:
+        """Create a session with connection pooling and retries."""
+        session = requests.Session()
+
+        # Configure retries
+        retry_strategy = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+        )
+
+        # Configure adapter with connection pooling
+        adapter = HTTPAdapter(
+            max_retries=retry_strategy,
+            pool_connections=10,
+            pool_maxsize=20,
+            pool_block=False
+        )
+
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+
+        return session
 
     def link_valid(self, link):
         """check if a link is valid."""
@@ -58,13 +100,21 @@ class searxSearch(Tools):
         return statuses
     
     def execute(self, blocks: list, safety: bool = False) -> str:
-        """Executes a search query against a SearxNG instance using POST and extracts URLs and titles."""
+        """
+        Executes a search query against a SearxNG instance.
+        Uses caching and connection pooling for performance.
+        """
         if not blocks:
             return "Error: No search query provided."
 
         query = blocks[0].strip()
         if not query:
             return "Error: Empty search query provided."
+
+        # Check cache first
+        cached_result = searxSearch._cache.get_search(query)
+        if cached_result is not None:
+            return cached_result.get("results", "No search results")
 
         search_url = f"{self.base_url}/search"
         headers = {
@@ -79,7 +129,14 @@ class searxSearch(Tools):
         }
         data = f"q={query}&categories=general&language=auto&time_range=&safesearch=0&theme=simple".encode('utf-8')
         try:
-            response = requests.post(search_url, headers=headers, data=data, verify=False)
+            # Use pooled session for better performance
+            response = searxSearch._session.post(
+                search_url,
+                headers=headers,
+                data=data,
+                verify=False,
+                timeout=15
+            )
             response.raise_for_status()
             html_content = response.text
             soup = BeautifulSoup(html_content, 'html.parser')
@@ -93,7 +150,13 @@ class searxSearch(Tools):
                     results.append(f"Title:{title}\nSnippet:{description}\nLink:{url}")
             if len(results) == 0:
                 return "No search results, web search failed."
-            return "\n\n".join(results)  # Return results as a single string, separated by newlines
+
+            result_str = "\n\n".join(results)
+
+            # Cache the results
+            searxSearch._cache.set_search(query, {"results": result_str})
+
+            return result_str
         except requests.exceptions.RequestException as e:
             raise Exception("\nSearxng search failed. did you run start_services.sh? is docker still running?") from e
 

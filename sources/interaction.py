@@ -1,10 +1,11 @@
 import readline
-from typing import List, Tuple, Type, Dict
+from typing import List, Tuple, Type, Dict, Optional
 
 from sources.text_to_speech import Speech
 from sources.utility import pretty_print, animate_thinking
 from sources.router import AgentRouter
 from sources.speech_to_text import AudioTranscriber, AudioRecorder
+from sources.cache import PromptCache
 import threading
 
 
@@ -16,14 +17,18 @@ class Interaction:
                  tts_enabled: bool = True,
                  stt_enabled: bool = True,
                  recover_last_session: bool = False,
-                 langs: List[str] = ["en", "zh"]
+                 langs: List[str] = ["en", "zh"],
+                 prompt_engineer_agent = None
                 ):
         self.is_active = True
         self.current_agent = None
         self.last_query = None
+        self.last_optimized_query = None  # Query optimizada por PromptEngineerAgent
         self.last_answer = None
         self.last_reasoning = None
         self.agents = agents
+        self.prompt_engineer_agent = prompt_engineer_agent  # Agente de optimización de prompts
+        self.prompt_cache = PromptCache()  # Cache para prompts optimizados
         self.tts_enabled = tts_enabled
         self.stt_enabled = stt_enabled
         self.recover_last_session = recover_last_session
@@ -146,23 +151,82 @@ class Interaction:
         self.is_active = True
         self.last_query = query
     
+    def _should_skip_optimization(self, query: str) -> bool:
+        """Check if query should skip prompt optimization."""
+        query_lower = query.lower().strip()
+
+        # Solo saltar para consultas muy cortas o saludos simples
+        if len(query_lower) < 10:
+            return True
+
+        # Skip for simple greetings only
+        simple_greetings = ["hola", "hello", "hi", "hey", "adios", "bye", "ok", "si", "no", "yes"]
+        if query_lower in simple_greetings:
+            return True
+
+        return False
+
+    async def optimize_prompt(self, query: str) -> str:
+        """
+        Optimize the user's prompt using the PromptEngineerAgent.
+        Uses caching and skips optimization for most queries to reduce latency.
+        Returns the optimized prompt or the original if optimization fails.
+        """
+        if self.prompt_engineer_agent is None:
+            return query
+
+        # Skip optimization for most queries to reduce latency
+        if self._should_skip_optimization(query):
+            return query
+
+        # Check cache first for faster response
+        cached_optimized = self.prompt_cache.get_optimized(query)
+        if cached_optimized is not None:
+            pretty_print("Usando prompt desde caché", color="status")
+            return cached_optimized
+
+        try:
+            pretty_print("Optimizando consulta...", color="status")
+            await self.prompt_engineer_agent.process(query, None)
+            optimized = self.prompt_engineer_agent.get_optimized_prompt()
+
+            if optimized and len(optimized) > 0:
+                # Cache the optimized prompt
+                self.prompt_cache.set_optimized(query, optimized)
+                return optimized
+            return query
+        except Exception as e:
+            pretty_print(f"Error optimizando: {str(e)}", color="warning")
+            return query
+
     async def think(self) -> bool:
         """Request AI agents to process the user input."""
         push_last_agent_memory = False
         if self.last_query is None or len(self.last_query) == 0:
             return False
-        agent = self.router.select_agent(self.last_query)
+
+        # Paso 1: Optimizar el prompt con PromptEngineerAgent
+        self.is_generating = True
+        optimized_query = await self.optimize_prompt(self.last_query)
+        self.last_optimized_query = optimized_query
+
+        # Paso 2: Seleccionar el agente apropiado usando el prompt optimizado
+        agent = self.router.select_agent(optimized_query)
         if agent is None:
+            self.is_generating = False
             return False
+
         if self.current_agent != agent and self.last_answer is not None:
             push_last_agent_memory = True
         tmp = self.last_answer
         self.current_agent = agent
-        self.is_generating = True
-        self.last_answer, self.last_reasoning = await agent.process(self.last_query, self.speech)
+
+        # Paso 3: Procesar con el agente seleccionado usando el prompt optimizado
+        self.last_answer, self.last_reasoning = await agent.process(optimized_query, self.speech)
         self.is_generating = False
+
         if push_last_agent_memory:
-            self.current_agent.memory.push('user', self.last_query)
+            self.current_agent.memory.push('user', optimized_query)
             self.current_agent.memory.push('assistant', self.last_answer)
         if self.last_answer == tmp:
             self.last_answer = None

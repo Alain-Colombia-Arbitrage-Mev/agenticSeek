@@ -1,5 +1,5 @@
 
-from typing import Tuple, Callable
+from typing import Tuple, Callable, List, Any
 from abc import abstractmethod
 import os
 import random
@@ -13,6 +13,20 @@ from sources.utility import pretty_print
 from sources.schemas import executorResult
 
 random.seed(time.time())
+
+# Global shared thread pool for all agents
+_shared_executor = None
+
+def get_shared_executor() -> ThreadPoolExecutor:
+    """Get or create a shared thread pool for all agents."""
+    global _shared_executor
+    if _shared_executor is None:
+        cpu_count = os.cpu_count() or 4
+        _shared_executor = ThreadPoolExecutor(
+            max_workers=min(16, cpu_count * 2),
+            thread_name_prefix="agent_worker"
+        )
+    return _shared_executor
 
 class Agent():
     """
@@ -48,7 +62,8 @@ class Agent():
         self.status_message = "Haven't started yet"
         self.stop = False
         self.verbose = verbose
-        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.executor = get_shared_executor()  # Use shared executor for better resource usage
+        self._current_task = None  # Track current async task for cancellation
     
     @property
     def get_agent_name(self) -> str:
@@ -122,10 +137,13 @@ class Agent():
     
     def request_stop(self) -> None:
         """
-        Request the agent to stop.
+        Request the agent to stop and cancel any running task.
         """
         self.stop = True
         self.status_message = "Stopped"
+        # Cancel any running async task
+        if self._current_task and not self._current_task.done():
+            self._current_task.cancel()
     
     @abstractmethod
     def process(self, prompt, speech_module) -> str:
@@ -160,10 +178,25 @@ class Agent():
     async def llm_request(self) -> Tuple[str, str]:
         """
         Asynchronously ask the LLM to process the prompt.
+        Supports cancellation via request_stop().
         """
+        if self.stop:
+            return "", ""
+
         self.status_message = "Thinking..."
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(self.executor, self.sync_llm_request)
+
+        # Create and store the task for potential cancellation
+        self._current_task = asyncio.current_task()
+
+        try:
+            result = await loop.run_in_executor(self.executor, self.sync_llm_request)
+            return result
+        except asyncio.CancelledError:
+            self.status_message = "Stopped"
+            return "", ""
+        finally:
+            self._current_task = None
     
     def sync_llm_request(self) -> Tuple[str, str]:
         """
@@ -283,3 +316,29 @@ class Agent():
                 if save_path != None:
                     tool.save_block(blocks, save_path)
         return True, feedback
+
+    async def execute_blocks_parallel(self, tool, blocks: List[str]) -> List[Tuple[str, bool]]:
+        """
+        Execute multiple blocks in parallel using async.
+        Returns list of (output, success) tuples.
+        """
+        if not blocks:
+            return []
+
+        loop = asyncio.get_event_loop()
+
+        async def execute_single(block: str) -> Tuple[str, bool]:
+            output = await loop.run_in_executor(self.executor, tool.execute, [block])
+            success = not tool.execution_failure_check(output)
+            return (output, success)
+
+        tasks = [execute_single(block) for block in blocks]
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def run_in_thread(self, func: Callable, *args, **kwargs) -> Any:
+        """Run a synchronous function in the thread pool."""
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            self.executor,
+            lambda: func(*args, **kwargs)
+        )

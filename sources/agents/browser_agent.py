@@ -7,7 +7,9 @@ import asyncio
 
 from sources.utility import pretty_print, animate_thinking
 from sources.agents.agent import Agent
+from sources.tools.serpApiSearch import HybridSearch, SerpApiSearch
 from sources.tools.searxSearch import searxSearch
+from sources.tools.BashInterpreter import BashInterpreter
 from sources.browser import Browser
 from sources.logger import Logger
 from sources.memory import Memory
@@ -25,8 +27,16 @@ class BrowserAgent(Agent):
         The Browser agent is an agent that navigate the web autonomously in search of answer
         """
         super().__init__(name, prompt_path, provider, verbose, browser)
+        # Use HybridSearch (SerpAPI + SearxNG fallback) for captcha-proof searching
+        try:
+            search_tool = HybridSearch()
+        except ValueError:
+            # Fall back to SearxNG only if SerpAPI not configured
+            search_tool = searxSearch()
+
         self.tools = {
-            "web_search": searxSearch(),
+            "web_search": search_tool,
+            "bash": BashInterpreter(),  # Para crear documentos de investigación
         }
         self.role = "web"
         self.type = "browser_agent"
@@ -178,9 +188,13 @@ class BrowserAgent(Agent):
         """
     
     async def llm_decide(self, prompt: str, show_reasoning: bool = False) -> Tuple[str, str]:
+        if self.stop:
+            return "", ""
         animate_thinking("Thinking...", color="status")
         self.memory.push('user', prompt)
         answer, reasoning = await self.llm_request()
+        if self.stop:
+            return "", ""
         self.last_reasoning = reasoning
         if show_reasoning:
             pretty_print(reasoning, color="failure")

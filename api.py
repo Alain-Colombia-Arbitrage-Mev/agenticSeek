@@ -16,7 +16,10 @@ import uuid
 
 from sources.llm_provider import Provider
 from sources.interaction import Interaction
-from sources.agents import CasualAgent, CoderAgent, FileAgent, PlannerAgent, BrowserAgent
+from sources.agents import (
+    CasualAgent, CoderAgent, FileAgent, PlannerAgent, BrowserAgent,
+    McpAgent, PromptEngineerAgent, BusinessAnalystAgent, GrowthHackingAgent
+)
 from sources.browser import Browser, create_driver
 from sources.utility import pretty_print
 from sources.logger import Logger
@@ -126,16 +129,49 @@ def initialize_system():
             name="Planner",
             prompt_path=f"prompts/{personality_folder}/planner_agent.txt",
             provider=provider, verbose=False, browser=browser
+        ),
+        McpAgent(
+            name="MCP Agent",
+            prompt_path=f"prompts/{personality_folder}/mcp_agent.txt",
+            provider=provider, verbose=False
+        ),
+        BusinessAnalystAgent(
+            name="Business Analyst",
+            prompt_path=f"prompts/{personality_folder}/business_analyst_agent.txt",
+            provider=provider, verbose=False
+        ),
+        GrowthHackingAgent(
+            name="Growth Hacker",
+            prompt_path=f"prompts/{personality_folder}/growth_hacking_agent.txt",
+            provider=provider, verbose=False
         )
     ]
-    logger.info("Agents initialized")
+    logger.info("Agents initialized (including Business Analyst and Growth Hacker)")
+
+    # Crear provider para PromptEngineerAgent con Kimi K2
+    fast_provider = Provider(
+        provider_name="openrouter",
+        model="moonshotai/kimi-k2-0905",  # Modelo para optimización de prompts
+        server_address=config["MAIN"]["provider_server_address"],
+        is_local=False
+    )
+    logger.info("Fast provider initialized for PromptEngineerAgent (kimi-k2)")
+
+    # Crear el PromptEngineerAgent con provider rápido
+    prompt_engineer = PromptEngineerAgent(
+        name="Prompt Engineer",
+        prompt_path=f"prompts/{personality_folder}/prompt_engineer_agent.txt",
+        provider=fast_provider, verbose=False
+    )
+    logger.info("PromptEngineerAgent initialized with fast model")
 
     interaction = Interaction(
         agents,
         tts_enabled=config.getboolean('MAIN', 'speak'),
         stt_enabled=config.getboolean('MAIN', 'listen'),
         recover_last_session=config.getboolean('MAIN', 'recover_last_session'),
-        langs=languages
+        langs=languages,
+        prompt_engineer_agent=prompt_engineer
     )
     logger.info("Interaction initialized")
     return interaction
@@ -168,16 +204,41 @@ async def is_active():
 
 @api.get("/stop")
 async def stop():
+    global is_generating
     logger.info("Stop endpoint called")
-    interaction.current_agent.request_stop()
-    return JSONResponse(status_code=200, content={"status": "stopped"})
+
+    # Detener la generación
+    is_generating = False
+    interaction.is_generating = False
+
+    # Detener todos los agentes
+    for agent in interaction.agents:
+        agent.request_stop()
+
+    # Detener agente actual si existe
+    if interaction.current_agent:
+        interaction.current_agent.request_stop()
+
+    return JSONResponse(status_code=200, content={"status": "stopped", "message": "Todos los agentes detenidos"})
 
 @api.get("/latest_answer")
 async def get_latest_answer():
     global query_resp_history
-    if interaction.current_agent is None:
-        return JSONResponse(status_code=404, content={"error": "No agent available"})
     uid = str(uuid.uuid4())
+
+    # Return idle status when no agent is active (no query made yet)
+    if interaction.current_agent is None:
+        return JSONResponse(status_code=200, content={
+            "done": "true",
+            "answer": "",
+            "reasoning": "",
+            "agent_name": "None",
+            "success": "true",
+            "blocks": {},
+            "status": "idle",
+            "uid": uid
+        })
+
     if not any(q["answer"] == interaction.current_agent.last_answer for q in query_resp_history):
         query_resp = {
             "done": "false",
@@ -193,9 +254,21 @@ async def get_latest_answer():
         interaction.current_agent.last_reasoning = ""
         query_resp_history.append(query_resp)
         return JSONResponse(status_code=200, content=query_resp)
+
     if query_resp_history:
         return JSONResponse(status_code=200, content=query_resp_history[-1])
-    return JSONResponse(status_code=404, content={"error": "No answer available"})
+
+    # Return idle status when no history available
+    return JSONResponse(status_code=200, content={
+        "done": "true",
+        "answer": "",
+        "reasoning": "",
+        "agent_name": "None",
+        "success": "true",
+        "blocks": {},
+        "status": "idle",
+        "uid": uid
+    })
 
 async def think_wrapper(interaction, query):
     try:
@@ -234,6 +307,8 @@ async def process_query(request: QueryRequest):
     )
     if is_generating:
         logger.warning("Another query is being processed, please wait.")
+        query_resp.answer = "Hay una consulta en proceso. Presiona Stop para cancelar."
+        query_resp.status = "busy"
         return JSONResponse(status_code=429, content=query_resp.jsonify())
 
     try:
@@ -262,7 +337,9 @@ async def process_query(request: QueryRequest):
         query_resp.agent_name = interaction.current_agent.agent_name
         query_resp.success = str(interaction.last_success)
         query_resp.blocks = blocks_json
-        
+        query_resp.original_query = request.query
+        query_resp.optimized_query = interaction.last_optimized_query or request.query
+
         query_resp_dict = {
             "done": query_resp.done,
             "answer": query_resp.answer,
@@ -270,7 +347,9 @@ async def process_query(request: QueryRequest):
             "success": query_resp.success,
             "blocks": query_resp.blocks,
             "status": query_resp.status,
-            "uid": query_resp.uid
+            "uid": query_resp.uid,
+            "original_query": query_resp.original_query,
+            "optimized_query": query_resp.optimized_query
         }
         query_resp_history.append(query_resp_dict)
 
@@ -278,7 +357,11 @@ async def process_query(request: QueryRequest):
         return JSONResponse(status_code=200, content=query_resp.jsonify())
     except Exception as e:
         logger.error(f"An error occurred: {str(e)}")
-        sys.exit(1)
+        is_generating = False
+        query_resp.answer = f"Error: {str(e)}"
+        query_resp.success = "false"
+        query_resp.done = "true"
+        return JSONResponse(status_code=500, content=query_resp.jsonify())
     finally:
         logger.info("Processing finished")
         if config.getboolean('MAIN', 'save_session'):

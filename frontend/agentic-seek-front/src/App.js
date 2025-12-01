@@ -4,8 +4,6 @@ import axios from "axios";
 import "./App.css";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { ResizableLayout } from "./components/ResizableLayout";
-import faviconPng from "./logo.png";
-
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 console.log("Using backend URL:", BACKEND_URL);
 
@@ -17,7 +15,7 @@ function App() {
   const [currentView, setCurrentView] = useState("blocks");
   const [responseData, setResponseData] = useState(null);
   const [isOnline, setIsOnline] = useState(false);
-  const [status, setStatus] = useState("Agents ready");
+  const [status, setStatus] = useState("Agentes listos");
   const [expandedReasoning, setExpandedReasoning] = useState(new Set());
   const messagesEndRef = useRef(null);
 
@@ -180,11 +178,19 @@ function App() {
       updateData(data);
     } catch (err) {
       console.error("Error:", err);
-      setError("Failed to process query.");
-      setMessages((prev) => [
-        ...prev,
-        { type: "error", content: "Error: Unable to get a response." },
-      ]);
+      if (err.response && err.response.status === 429) {
+        setError("Sistema ocupado");
+        setMessages((prev) => [
+          ...prev,
+          { type: "error", content: "Hay una consulta en proceso. Presiona Stop para cancelar y enviar una nueva." },
+        ]);
+      } else {
+        setError("Error al procesar");
+        setMessages((prev) => [
+          ...prev,
+          { type: "error", content: "Error: No se pudo obtener respuesta." },
+        ]);
+      }
     } finally {
       console.log("Query completed");
       setIsLoading(false);
@@ -204,11 +210,8 @@ function App() {
     <div className="app">
       <header className="header">
         <div className="header-brand">
-          <div className="logo-container">
-            <img src={faviconPng} alt="AgenticSeek" className="logo-icon" />
-          </div>
           <div className="brand-text">
-            <h1>AgenticSeek</h1>
+            <h1>Fidubit Agent</h1>
           </div>
         </div>
         <div className="header-status">
@@ -217,7 +220,7 @@ function App() {
           >
             <div className="status-dot"></div>
             <span className="status-text">
-              {isOnline ? "Online" : "Offline"}
+              {isOnline ? "En línea" : "Desconectado"}
             </span>
           </div>
         </div>
@@ -242,11 +245,11 @@ function App() {
       <main className="main">
         <ResizableLayout initialLeftWidth={50}>
           <div className="chat-section">
-            <h2>Chat Interface</h2>
+            <h2>Chat</h2>
             <div className="messages">
               {messages.length === 0 ? (
                 <p className="placeholder">
-                  No messages yet. Type below to start!
+                  No hay mensajes aún. ¡Escribe abajo para comenzar!
                 </p>
               ) : (
                 messages.map((msg, index) => (
@@ -277,11 +280,11 @@ function App() {
                           onClick={() => toggleReasoning(index)}
                           title={
                             expandedReasoning.has(index)
-                              ? "Hide reasoning"
-                              : "Show reasoning"
+                              ? "Ocultar razonamiento"
+                              : "Mostrar razonamiento"
                           }
                         >
-                          {expandedReasoning.has(index) ? "▼" : "▶"} Reasoning
+                          {expandedReasoning.has(index) ? "▼" : "▶"} Razonamiento
                         </button>
                       )}
                     </div>
@@ -296,7 +299,7 @@ function App() {
             {isOnline && <div className="loading-animation">{status}</div>}
             {!isLoading && !isOnline && (
               <p className="loading-animation">
-                System offline. Deploy backend first.
+                Sistema desconectado. Despliega el backend primero.
               </p>
             )}
             <form onSubmit={handleSubmit} className="input-form">
@@ -304,7 +307,7 @@ function App() {
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Type your query..."
+                placeholder="Escribe tu consulta..."
                 disabled={isLoading}
               />
               <div className="action-buttons">
@@ -312,7 +315,7 @@ function App() {
                   type="submit"
                   disabled={isLoading}
                   className="icon-button"
-                  aria-label="Send message"
+                  aria-label="Enviar mensaje"
                 >
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
                     <path
@@ -328,7 +331,7 @@ function App() {
                   type="button"
                   onClick={handleStop}
                   className="icon-button stop-button"
-                  aria-label="Stop processing"
+                  aria-label="Detener proceso"
                 >
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
                     <rect
@@ -346,13 +349,13 @@ function App() {
           </div>
 
           <div className="computer-section">
-            <h2>Computer View</h2>
+            <h2>Vista del Computador</h2>
             <div className="view-selector">
               <button
                 className={currentView === "blocks" ? "active" : ""}
                 onClick={() => setCurrentView("blocks")}
               >
-                Editor View
+                Editor
               </button>
               <button
                 className={currentView === "screenshot" ? "active" : ""}
@@ -362,7 +365,7 @@ function App() {
                     : handleGetScreenshot
                 }
               >
-                Browser View
+                Navegador
               </button>
             </div>
             <div className="content">
@@ -374,22 +377,22 @@ function App() {
                   Object.values(responseData.blocks).length > 0 ? (
                     Object.values(responseData.blocks).map((block, index) => (
                       <div key={index} className="block">
-                        <p className="block-tool">Tool: {block.tool_type}</p>
+                        <p className="block-tool">Herramienta: {block.tool_type}</p>
                         <pre>{block.block}</pre>
                         <p className="block-feedback">
-                          Feedback: {block.feedback}
+                          Resultado: {block.feedback}
                         </p>
                         {block.success ? (
-                          <p className="block-success">Success</p>
+                          <p className="block-success">Éxito</p>
                         ) : (
-                          <p className="block-failure">Failure</p>
+                          <p className="block-failure">Error</p>
                         )}
                       </div>
                     ))
                   ) : (
                     <div className="block">
-                      <p className="block-tool">Tool: No tool in use</p>
-                      <pre>No file opened</pre>
+                      <p className="block-tool">Herramienta: Ninguna en uso</p>
+                      <pre>Sin archivo abierto</pre>
                     </div>
                   )}
                 </div>

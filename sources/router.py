@@ -2,9 +2,10 @@ import os
 import sys
 import torch
 import random
-from typing import List, Tuple, Type, Dict
+import hashlib
+import threading
+from typing import List, Tuple, Type, Dict, Optional
 
-from transformers import pipeline
 from adaptive_classifier import AdaptiveClassifier
 
 from sources.agents.agent import Agent
@@ -15,6 +16,32 @@ from sources.agents.browser_agent import BrowserAgent
 from sources.language import LanguageUtility
 from sources.utility import pretty_print, animate_thinking, timer_decorator
 from sources.logger import Logger
+from sources.cache import get_cache, LRUCache
+
+
+class LazyPipeline:
+    """Lazy loader for heavy ML pipelines like BART."""
+    _instance = None
+    _lock = threading.Lock()
+
+    def __init__(self, pipeline_name: str, model: str):
+        self.pipeline_name = pipeline_name
+        self.model = model
+        self._pipeline = None
+
+    @property
+    def pipeline(self):
+        """Load the pipeline only when first accessed."""
+        if self._pipeline is None:
+            with LazyPipeline._lock:
+                if self._pipeline is None:
+                    from transformers import pipeline
+                    animate_thinking(f"Loading {self.model}...", color="status")
+                    self._pipeline = pipeline(self.pipeline_name, model=self.model)
+        return self._pipeline
+
+    def __call__(self, *args, **kwargs):
+        return self.pipeline(*args, **kwargs)
 
 class AgentRouter:
     """
@@ -24,6 +51,11 @@ class AgentRouter:
         self.agents = agents
         self.logger = Logger("router.log")
         self.lang_analysis = LanguageUtility(supported_language=supported_language)
+
+        # Local cache for routing decisions (very fast, in-memory only)
+        self._routing_cache = LRUCache(maxsize=500, ttl=600)  # 10 min TTL
+        self._complexity_cache = LRUCache(maxsize=500, ttl=600)
+
         self.pipelines = self.load_pipelines()
         self.talk_classifier = self.load_llm_router()
         self.complexity_classifier = self.load_llm_router()
@@ -31,15 +63,16 @@ class AgentRouter:
         self.learn_few_shots_complexity()
         self.asked_clarify = False
     
-    def load_pipelines(self) -> Dict[str, Type[pipeline]]:
+    def load_pipelines(self) -> Dict[str, LazyPipeline]:
         """
         Load the pipelines for the text classification used for routing.
+        Uses lazy loading to defer heavy model loading until first use.
         returns:
-            Dict[str, Type[pipeline]]: The loaded pipelines
+            Dict[str, LazyPipeline]: The lazy-loaded pipelines
         """
-        animate_thinking("Loading zero-shot pipeline...", color="status")
+        pretty_print("Initializing router pipelines (lazy loading enabled)...", color="status")
         return {
-            "bart": pipeline("zero-shot-classification", model="facebook/bart-large-mnli")
+            "bart": LazyPipeline("zero-shot-classification", "facebook/bart-large-mnli")
         }
 
     def load_llm_router(self) -> AdaptiveClassifier:
@@ -350,6 +383,48 @@ class AgentRouter:
             ("can you find research.pdf in my drive", "files"),
             ("hi", "talk"),
             ("hello", "talk"),
+            # Business Analyst Agent examples
+            ("Is my business idea viable?", "business_analysis"),
+            ("Analyze if this startup idea could work", "business_analysis"),
+            ("What's the market size for a coffee shop?", "business_analysis"),
+            ("Can you evaluate my business plan?", "business_analysis"),
+            ("Is it worth investing in this business?", "business_analysis"),
+            ("Calculate the ROI for my new venture", "business_analysis"),
+            ("What are the risks of starting this business?", "business_analysis"),
+            ("Analyze competitors in the food delivery market", "business_analysis"),
+            ("Is opening a restaurant profitable?", "business_analysis"),
+            ("Evaluate the viability of my app idea", "business_analysis"),
+            ("What's the break-even point for my business?", "business_analysis"),
+            ("SWOT analysis for my startup", "business_analysis"),
+            ("Is the market saturated for this product?", "business_analysis"),
+            ("Financial projections for my business", "business_analysis"),
+            ("Analyze if I should pivot my startup", "business_analysis"),
+            ("¿Es viable mi idea de negocio?", "business_analysis"),
+            ("Analiza si mi startup puede funcionar", "business_analysis"),
+            ("¿Cuál es el tamaño del mercado para esto?", "business_analysis"),
+            ("Evalúa mi plan de negocios", "business_analysis"),
+            ("¿Vale la pena invertir en este negocio?", "business_analysis"),
+            # Growth Hacking Agent examples
+            ("How can I grow my startup fast?", "growth_marketing"),
+            ("What marketing channels should I use?", "growth_marketing"),
+            ("Create a growth strategy for my app", "growth_marketing"),
+            ("How to optimize my marketing budget?", "growth_marketing"),
+            ("What's the best CAC for my industry?", "growth_marketing"),
+            ("How to create a viral loop?", "growth_marketing"),
+            ("Growth hacking tactics for SaaS", "growth_marketing"),
+            ("How to reduce customer acquisition cost?", "growth_marketing"),
+            ("Best channels for user acquisition", "growth_marketing"),
+            ("How to increase retention rate?", "growth_marketing"),
+            ("Marketing strategy for limited budget", "growth_marketing"),
+            ("How to scale my marketing efforts?", "growth_marketing"),
+            ("SEO vs paid ads for my business", "growth_marketing"),
+            ("How to create a referral program?", "growth_marketing"),
+            ("Social media strategy for startups", "growth_marketing"),
+            ("¿Cómo puedo crecer mi startup rápido?", "growth_marketing"),
+            ("¿Qué canales de marketing debo usar?", "growth_marketing"),
+            ("Crea una estrategia de crecimiento", "growth_marketing"),
+            ("¿Cómo optimizo mi presupuesto de marketing?", "growth_marketing"),
+            ("Estrategia de growth hacking para mi negocio", "growth_marketing"),
         ]
         random.shuffle(few_shots)
         texts = [text for text, _ in few_shots]
@@ -367,9 +442,14 @@ class AgentRouter:
         predictions = sorted(predictions, key=lambda x: x[1], reverse=True)
         return predictions[0]
     
+    def _get_cache_key(self, text: str) -> str:
+        """Generate cache key for routing."""
+        return hashlib.md5(text.lower().strip().encode()).hexdigest()
+
     def router_vote(self, text: str, labels: list, log_confidence:bool = False) -> str:
         """
         Vote between the LLM router and BART model.
+        Uses caching to avoid recomputing for repeated queries.
         Args:
             text: The input text
             labels: The labels to classify
@@ -378,6 +458,15 @@ class AgentRouter:
         """
         if len(text) <= 8:
             return "talk"
+
+        # Check cache first
+        cache_key = self._get_cache_key(text)
+        cached_result = self._routing_cache.get(cache_key)
+        if cached_result is not None:
+            self.logger.info(f"Cache hit for routing: {text[:50]}...")
+            return cached_result
+
+        # Compute routing
         result_bart = self.pipelines['bart'](text, labels)
         result_llm_router = self.llm_router(text)
         bart, confidence_bart = result_bart['labels'][0], result_bart['scores'][0]
@@ -387,7 +476,13 @@ class AgentRouter:
         self.logger.info(f"Routing Vote for text {text}: BART: {bart} ({final_score_bart}) LLM-router: {llm_router} ({final_score_llm})")
         if log_confidence:
             pretty_print(f"Agent choice -> BART: {bart} ({final_score_bart}) LLM-router: {llm_router} ({final_score_llm})")
-        return bart if final_score_bart > final_score_llm else llm_router
+
+        result = bart if final_score_bart > final_score_llm else llm_router
+
+        # Cache the result
+        self._routing_cache.set(cache_key, result)
+
+        return result
     
     def find_first_sentence(self, text: str) -> str:
         first_sentence = None
@@ -400,12 +495,18 @@ class AgentRouter:
     
     def estimate_complexity(self, text: str) -> str:
         """
-        Estimate the complexity of the text.
+        Estimate the complexity of the text with caching.
         Args:
             text: The input text
         Returns:
         str: The estimated complexity
         """
+        # Check cache first
+        cache_key = f"complexity:{self._get_cache_key(text)}"
+        cached_result = self._complexity_cache.get(cache_key)
+        if cached_result is not None:
+            return cached_result
+
         try:
             predictions = self.complexity_classifier.predict(text)
         except Exception as e:
@@ -417,13 +518,18 @@ class AgentRouter:
         complexity, confidence = predictions[0][0], predictions[0][1]
         if confidence < 0.5:
             self.logger.info(f"Low confidence in complexity estimation: {confidence}")
-            return "HIGH"
-        if complexity == "HIGH":
-            return "HIGH"
+            result = "HIGH"
+        elif complexity == "HIGH":
+            result = "HIGH"
         elif complexity == "LOW":
-            return "LOW"
-        pretty_print(f"Failed to estimate the complexity of the text.", color="failure")
-        return "LOW"
+            result = "LOW"
+        else:
+            pretty_print(f"Failed to estimate the complexity of the text.", color="failure")
+            result = "LOW"
+
+        # Cache the result
+        self._complexity_cache.set(cache_key, result)
+        return result
     
     def find_planner_agent(self) -> Agent:
         """
